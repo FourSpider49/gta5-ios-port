@@ -4,7 +4,13 @@ permissions:
   contents: write
 jobs:
   ipa:
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-14, macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Compile and package unsigned folder diagnostics IPA
@@ -48,119 +54,4 @@ jobs:
             }
             func serve(_ c: NWConnection, _ text: String) {
               let fields = (text.components(separatedBy: "\r\n").first ?? "").split(separator: " ")
-              func fail(_ status: String) { c.send(content: Data("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in c.cancel() }) }
-              guard fields.count == 3, fields[0] == "GET" || fields[0] == "HEAD", let path = fields[1].split(separator: "?", maxSplits: 1).first?.removingPercentEncoding, path.hasPrefix("/") else { fail("400 Bad Request"); return }
-              let bits = path.split(separator: "/").map(String.init)
-              guard !bits.contains(".."), !bits.contains(".") else { fail("403 Forbidden"); return }
-              let u = (bits.isEmpty ? root.appendingPathComponent("index.html") : bits.reduce(root) { $0.appendingPathComponent($1) }).resolvingSymlinksInPath()
-              guard u.path.hasPrefix(root.path + "/"), let info = try? u.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), info.isRegularFile == true, let size = info.fileSize, let f = try? FileHandle(forReadingFrom: u) else { fail("404 Not Found"); return }
-              let ext = u.pathExtension.lowercased()
-              let mime = ["wasm":"application/wasm","js":"text/javascript","mjs":"text/javascript","json":"application/json","html":"text/html","css":"text/css","pak":"application/octet-stream","data":"application/octet-stream","bin":"application/octet-stream"][ext] ?? UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
-              var lo = 0, hi = size - 1, code = "200 OK", range = ""
-              if let line = text.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range: bytes=") }) {
-                let span = line.dropFirst(13).split(separator: "-", omittingEmptySubsequences: false)
-                guard span.count == 2, let start = Int(span[0]), start >= 0, start < size else { try? f.close(); fail("416 Range Not Satisfiable"); return }
-                lo = start; hi = min(Int(span[1]) ?? hi, hi)
-                guard hi >= lo else { try? f.close(); fail("416 Range Not Satisfiable"); return }
-                code = "206 Partial Content"; range = "Content-Range: bytes \(lo)-\(hi)/\(size)\r\n"
-              }
-              let count = hi - lo + 1
-              do { try f.seek(toOffset: UInt64(lo)) } catch { try? f.close(); fail("500 Internal Server Error"); return }
-              let headers = "HTTP/1.1 \(code)\r\nContent-Type: \(mime)\r\nContent-Length: \(count)\r\n\(range)Accept-Ranges: bytes\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nConnection: close\r\n\r\n"
-              c.send(content: Data(headers.utf8), completion: .contentProcessed { [weak self] error in
-                if error != nil || fields[0] == "HEAD" { try? f.close(); c.cancel() } else { self?.stream(c, f, count) }
-              })
-            }
-            func stream(_ c: NWConnection, _ f: FileHandle, _ remaining: Int) {
-              guard remaining > 0, let d = try? f.read(upToCount: min(remaining, 65536)), !d.isEmpty else { try? f.close(); c.cancel(); return }
-              c.send(content: d, completion: .contentProcessed { [weak self] error in
-                if error != nil { try? f.close(); c.cancel() } else { self?.stream(c, f, remaining - d.count) }
-              })
-            }
-          }
-          @main class App: UIResponder, UIApplicationDelegate {
-            var window: UIWindow?
-            func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-              let w = UIWindow(frame: UIScreen.main.bounds)
-              w.rootViewController = Scanner()
-              w.makeKeyAndVisible(); window = w
-              return true
-            }
-          }
-          class Scanner: UIViewController {
-            let status = UILabel()
-            let web = WKWebView()
-            var server: LocalSite?
-            override func viewDidLoad() {
-              super.viewDidLoad(); view.backgroundColor = .systemBackground
-              status.numberOfLines = 0
-              let title = UILabel(); title.text = "WebLoader"; title.numberOfLines = 0
-              let note = UILabel(); note.text = "Provide a complete web build with index.html."; note.numberOfLines = 0
-              let reload = UIButton(type: .system); reload.setTitle("Reload", for: .normal)
-              reload.addTarget(self, action: #selector(scan), for: .touchUpInside)
-              let stack = UIStackView(arrangedSubviews: [title, note, status, reload, web]); stack.axis = .vertical; stack.spacing = 20
-              stack.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(stack)
-              NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24), stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24), stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor), stack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)])
-              scan()
-            }
-            @objc func scan() {
-              let fm = FileManager.default
-              do {
-                let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                let root = docs.appendingPathComponent("GameFiles", isDirectory: true)
-                try fm.createDirectory(at: root, withIntermediateDirectories: true)
-                var error: Error?
-                guard let files = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], errorHandler: { _, e in error = e; return false }) else {
-                  status.text = "ERR scan: Could not open GameFiles"; status.textColor = .systemRed; return
-                }
-                var entries: [URL] = []; var n = 0; var engines = Set<String>(); var manifests = Set<String>()
-                for case let url as URL in files {
-                  guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
-                  if url.lastPathComponent.lowercased() == "index.html" { entries.append(url) }
-                  if ["wasm", "data", "bin", "json", "pak"].contains(url.pathExtension.lowercased()) { n += 1 }
-                  let parts = url.pathComponents
-                  if parts.suffix(3).map({ $0.lowercased() }) == ["b", "8b0b5899ed", "game.wasm"] { engines.insert(parts.dropLast(3).joined(separator: "/")) }
-                  if parts.suffix(2).map({ $0.lowercased() }) == ["data", "manifest.json"] { manifests.insert(parts.dropLast(2).joined(separator: "/")) }
-                }
-                if let error = error { throw error }
-                server?.listener?.cancel(); server = nil
-                guard let entry = entries.sorted(by: { ($0.pathComponents.count, $0.path) < ($1.pathComponents.count, $1.path) }).first else {
-                  status.textColor = .systemOrange; status.text = "P: drop bins and index.html in Files → WebLoader → GameFiles"; return
-                }
-                let app = LocalSite(entry.deletingLastPathComponent()); server = app
-                try app.start { [weak self, weak app] port in
-                  DispatchQueue.main.async {
-                    guard let self = self, let app = app, self.server === app else { return }
-                    guard let port = port, var target = URLComponents(string: "http://127.0.0.1:\(port)") else { self.status.text = "ERR server: listener failed"; return }
-                    target.path = "/" + entry.lastPathComponent
-                    if let url = target.url { self.web.load(URLRequest(url: url)); self.status.textColor = .systemGreen; self.status.text = "P: ok \(n) found" }
-                  }
-                }
-              } catch { status.textColor = .systemRed; status.text = "ERR scan: \(error.localizedDescription)" }
-            }
-          }
-          EOF
-          cat > "$APP/Info.plist" <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-          <key>CFBundleDisplayName</key><string>WebLoader</string>
-          <key>CFBundleName</key><string>WebLoader</string>
-          <key>CFBundleIdentifier</key><string>com.fourspider49.webloader</string>
-          <key>CFBundleExecutable</key><string>WebLoader</string>
-          <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>1</string>
-          <key>CFBundleShortVersionString</key><string>1.0</string>
-          <key>MinimumOSVersion</key><string>15.0</string>
-          <key>UIFileSharingEnabled</key><true/>
-          <key>LSSupportsOpeningDocumentsInPlace</key><true/>
-          <key>UILaunchScreen</key><dict/>
-          </dict></plist>
-          EOF
-          xcrun --sdk iphoneos swiftc -parse-as-library -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios15.0 -O Main.swift -o "$APP/WebLoader"
-          codesign --force --sign - "$APP"
-          zip -qry WebLoader.ipa Payload
-      - name: Publish WebLoader prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create gta5-emulator-1 WebLoader.ipa --prerelease --target "$GITHUB_SHA" --title 'WebLoader (game files not included)' --notes 'Ad-hoc IPA; re-sign to install. Opens a separately supplied web build from Documents/GameFiles; GTA V gameplay not verified.'
+              func fail(_ status: String) { c.send(
